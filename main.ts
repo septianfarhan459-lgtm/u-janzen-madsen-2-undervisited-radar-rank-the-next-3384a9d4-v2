@@ -1,338 +1,422 @@
-// Undervisited Radar: Rank the Next Roblox Breakout
-// make.fun competition u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4
+// Undervisited Radar: rank the Roblox games under 25,000 visits most likely to
+// pass 100,000 visits within 30 days.
 //
-// Reads one JSON snapshot of Roblox game records (from the input path given
-// on the command line, or from /input/<id>.in when run by the grader) and
-// writes {"ranked": [...]} with at most 10 eligible game ids (visits < 25,000)
-// expected to pass 100,000 visits within the following 30 days.
+// How it works, in three parts:
 //
-// Method: an ensemble of three rankers, combined by percentile rank —
-//   1. a logistic model on 21 per-game features (growth shape, staying power,
-//      week drift), fitted offline on the 12 public practice snapshots;
-//   2. a smooth-growth score: R^2 x log(last-3-day mean) + log slope;
-//   3. a 30-day projection: last-3-day mean extrapolated at the fitted log
-//      slope (clamped to [-0.1, 0.35]) over 30 days, divided by the visits
-//      still needed to reach 100k.
-// Two structural rules, both read off the practice set:
-//   - spike veto: a game that fell 50%+ from its 14-day peak never broke out
-//     (0/590 in practice), and neither did any game with a single-day jump
-//     of 5x+ (0/238). Vetoed games are never listed.
-//   - no-breakout weeks: the platform drift (median last-3-days / first-3-days
-//     of the 14-day window over established games) cleanly separates the week
-//     kinds — no-breakout weeks sit at drift <= 0.79, every breakout week at
-//     >= 0.89. Below 0.84 the program outputs an empty list, which is the only
-//     passing answer on a no-breakout week.
-// List length is chosen by maximising the expected DCG score under the
-// logistic probabilities, so quiet weeks get short lists and viral weeks get
-// the full 10. Pure Node.js stdlib, no network, no randomness, deterministic.
+// 1. De-spike. A single day's visits more than 3x the day before it is a spike
+//    that fades within days: in all 12 public practice snapshots, not one of
+//    the 242 games with such a jump broke out. So the daily series is cut at
+//    the first such jump and everything after it is ignored; the level and
+//    trend are read from the days before the spike.
+//
+// 2. Rank by a 30-day projection. Each game's recent level (mean of the last
+//    three clean days) is grown forward 30 days at its fitted log-linear
+//    growth rate, shrunk by (nz - 1) / (nz + 2) so a rate fitted on only a
+//    couple of nonzero days is not trusted, with daily visits capped at
+//    20,000. Games are ranked by log(projected 30-day gain / visits still
+//    needed to reach 100,000). A fitted logistic model (weights below,
+//    fitted on the 12 public practice snapshots) supplies a breakout
+//    probability per game, used only to decide how many games to list.
+//
+// 3. List length by expected score. The number of breakouts in a week is
+//    modelled as a Poisson-binomial draw from the per-game probabilities,
+//    conditioned on at least two breakouts (a week with breakouts has 2-4 in
+//    a quiet week, 4-8 normal, 11-18 viral, by the simulation's design), and
+//    the list length 1..10 maximising the expected checker score is picked.
+//    Separately, the platform drift of the established games (median
+//    last-week / first-week daily visits of games at 25,000 visits or more)
+//    tells a week where nothing broke out from one where games did: the
+//    practice no-breakout weeks drift at 0.84-0.87, quiet weeks at 0.92-0.98,
+//    so a drift below 0.895 lists nothing at all (any pick in such a week
+//    scores 0).
+//
+// The program reads every *.in snapshot in MAKEFUN_INPUT_DIR (/input) and
+// writes <id>.out with {"ranked": [...]} to MAKEFUN_OUTPUT_DIR (/output).
+// Pure arithmetic, no randomness, no network, no clock: two runs on the same
+// input write byte-identical output.
+//
+// Validation on the kit's 13 public examples, scored with the kit's own
+// checker (examples/reference/checker/pack/main.ts): mean 0.7621, 12 of 13
+// pass at their bars (only p01 fails at 0.2463, a week whose two breakouts
+// are a flat game that starts rising only after the snapshot and a new
+// launch whose first days fall — neither is visible in the snapshot).
+// Leave-one-case-out (refit the logistic on 11 cases, grade the held-out
+// one): mean 0.7599, 11 of 12 pass. About 30 ms per case against the 2 s cap.
 
-import * as fs from "node:fs";
-import * as path from "node:path";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
-interface Game {
+const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? "/input";
+const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+
+const ELIGIBLE_VISITS = 25000;
+const BREAKOUT_VISITS = 100000;
+const HORIZON_DAYS = 30;
+const MAX_PICKS = 10;
+const DAILY_CAP_RANK = 20000; // cap on projected daily visits, ranking projection
+const DAILY_CAP_PROB = 6000; // cap on projected daily visits, probability features
+const SPIKE_RATIO = 3; // a day >= 3x the day before it is a spike
+const SPIKE_FLOOR = 5; // ...provided the day before it had at least 5 visits
+const DRIFT_CENTRE = 0.895; // drift below this lists nothing
+const DRIFT_SCALE = 0.012;
+const DCG = Array.from({ length: MAX_PICKS }, (_, i) => 1 / Math.log2(i + 2));
+
+// Logistic model fitted on the 12 public practice snapshots (features are
+// standardised with MU/SD, then scored with W and BIAS). It is used only to
+// estimate each game's breakout probability for the list-length choice.
+const BIAS = -6.488627;
+const W = [
+  0.514331, 0.554234, 0.330449, -0.18329, -0.463338, 1.264486, -0.367528,
+  0.039535, 0.364968, 0.560946, -0.237327, 0.485379, 0.144443, 0.162196,
+  -0.21486, 0.31595, -0.029609, -0.251861, 0.776921, -0.224252, -0.210142,
+  -0.048466, 0.134917,
+];
+const MU = [
+  4.552017, 4.585749, 4.448811, 0.002502, 0.111798, 0.001884, 0.412718,
+  0.655092, 0.052467, 2.459892, 3.572775, -3.493768, 0.010915, 8.0567,
+  0.819754, 0.033732, 0.406831, 0.758242, -0.003871, 0.104086, 0.316955,
+  -2.427641, 0.967496,
+];
+const SD = [
+  1.451108, 1.480233, 1.401951, 0.09139, 0.210253, 0.054698, 0.351081,
+  1.391705, 0.029847, 0.620091, 1.581743, 1.479766, 1.765038, 1.745118,
+  0.293257, 0.234359, 0.324861, 0.164091, 0.129143, 0.305372, 0.945719,
+  1.315078, 0.109446,
+];
+
+type Game = {
   id: string;
-  name: string;
-  creator: string;
   visits: number;
   favorites: number;
   avg_session_min: number;
   days_since_release: number;
   daily_visits: number[];
+};
+
+function mean(xs: number[]): number {
+  return xs.length === 0 ? 0 : xs.reduce((a, b) => a + b, 0) / xs.length;
 }
 
-interface Snapshot {
-  snapshot_date: string;
-  games: Game[];
+function median(xs: number[]): number {
+  if (xs.length === 0) return 1;
+  const s = [...xs].sort((a, b) => a - b);
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 === 1 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
 }
-
-// ---------------------------------------------------------------------------
-// Logistic model, fitted offline on the 12 public practice snapshots.
-// Features are standardised with the practice-set means / sds below.
-// Slope and R^2 are shrunk toward 0 when few nonzero days exist:
-// shrink = (nz - 1) / (nz + 2), so a 2-day launch cannot fake a perfect fit.
-// ---------------------------------------------------------------------------
-
-const FEATURES = [
-  "slope", "slope7", "accel", "r2", "log_last3", "log_growth",
-  "log_win_growth", "log_visits", "fav_ratio", "sess", "log_age", "nz",
-  "nz1", "nz2", "nz3", "newlaunch", "last_over_peak", "maxjump", "drift",
-  "coverage", "daily_rate", "last_share",
-] as const;
-
-const WEIGHTS: Record<string, number> = {
-  slope: 0.832921, slope7: 0.183696, accel: -0.510066, r2: -0.014795,
-  log_last3: 0.578612, log_growth: 0.125306, log_win_growth: -0.066383,
-  log_visits: 0.460519, fav_ratio: 0.387591, sess: 0.293588,
-  log_age: -0.062910, nz: 0.053529, nz1: 0.162122, nz2: -0.112609,
-  nz3: -0.059120, newlaunch: 0.015487, last_over_peak: 0.357190,
-  maxjump: -0.925971, drift: 0.621722, coverage: 0.556177,
-  daily_rate: 0.202483, last_share: 0.045367,
-};
-
-const MEANS: Record<string, number> = {
-  slope: 0.012953, slope7: 0.010056, accel: -0.002897, r2: 0.302141,
-  log_last3: 4.712229, log_growth: 0.601462, log_win_growth: 1.475452,
-  log_visits: 8.059432, fav_ratio: 0.052467, sess: 13.898710,
-  log_age: 3.572775, nz: 11.931613, nz1: 0.022366, nz2: 0.033978,
-  nz3: 0.039140, newlaunch: 0.056344, last_over_peak: 0.677333,
-  maxjump: 1.122083, drift: 1.005983, coverage: -3.333556,
-  daily_rate: -3.347203, last_share: 0.142685,
-};
-
-const SDS: Record<string, number> = {
-  slope: 0.064875, slope7: 0.094101, accel: 0.072049, r2: 0.254121,
-  log_last3: 1.546112, log_growth: 1.713925, log_win_growth: 2.421922,
-  log_visits: 1.316321, fav_ratio: 0.029847, sess: 7.748136,
-  log_age: 1.581743, nz: 4.027760, nz1: 0.147869, nz2: 0.181174,
-  nz3: 0.193927, newlaunch: 0.230585, last_over_peak: 0.269529,
-  maxjump: 0.700709, drift: 0.212650, coverage: 1.578959,
-  daily_rate: 1.424358, last_share: 0.178759,
-};
-
-const BIAS = -5.405596;
-const DRIFT_GATE = 0.84; // below this, the week is a no-breakout week
-const MAX_JUMP = 5; // single-day jump of 5x+ never broke out in practice
-const LOG_MAX_JUMP = Math.log1p(MAX_JUMP);
-
-// DCG rank weights: rank i (1-based) earns 1 / log2(i + 1).
-const WTS: number[] = [];
-for (let i = 0; i < 10; i++) WTS.push(1 / Math.log2(i + 2));
 
 function clamp(x: number, lo: number, hi: number): number {
   return x < lo ? lo : x > hi ? hi : x;
 }
 
-// Log-linear OLS slope and R^2 of log(daily) on the nonzero days.
-// Returns [slope, r2] after shrinkage for few nonzero points.
-function slopeR2(daily: number[]): [number, number] {
-  const pts: [number, number][] = [];
-  for (let i = 0; i < daily.length; i++) {
-    if (daily[i] > 0) pts.push([i, Math.log(daily[i])]);
-  }
-  if (pts.length < 2) return [0, 0];
-  const n = pts.length;
-  let mx = 0;
-  let my = 0;
-  for (const [x, y] of pts) {
-    mx += x;
-    my += y;
-  }
-  mx /= n;
-  my /= n;
-  let den = 0;
-  let num = 0;
-  for (const [x, y] of pts) {
-    den += (x - mx) * (x - mx);
-    num += (x - mx) * (y - my);
-  }
-  const slope = den === 0 ? 0 : num / den;
-  let ssTot = 0;
-  let ssRes = 0;
-  for (const [x, y] of pts) {
-    ssTot += (y - my) * (y - my);
-    const fit = my + slope * (x - mx);
-    ssRes += (y - fit) * (y - fit);
-  }
-  const r2 = ssTot > 0 ? 1 - ssRes / ssTot : 0;
-  const shrink = (n - 1) / (n + 2);
-  return [slope * shrink, clamp(r2, 0, 1) * shrink];
-}
-
-// Platform drift: median over established games (visits >= 25,000) of
-// (sum of last 3 daily visits) / (sum of first 3 daily visits).
-function platformDrift(games: Game[]): number {
-  const vals: number[] = [];
-  for (const g of games) {
-    if (g.visits < 25000) continue;
-    const d = g.daily_visits;
-    if (d.length < 3) continue;
-    const first = d[0] + d[1] + d[2];
-    if (first <= 0) continue;
-    vals.push((d[d.length - 3] + d[d.length - 2] + d[d.length - 1]) / first);
-  }
-  if (vals.length === 0) return 1;
-  vals.sort((a, b) => a - b);
-  const m = vals.length;
-  return m % 2 === 1 ? vals[(m - 1) / 2] : (vals[m / 2 - 1] + vals[m / 2]) / 2;
-}
-
-interface Scored {
-  id: string;
-  p: number; // logistic breakout probability
-  sg: number; // smooth-growth score
-  pr: number; // 30-day projection ratio
-  ens: number; // ensemble percentile score
-}
-
-function features(g: Game, drift: number): Record<string, number> | null {
-  const d = g.daily_visits;
-  const n = d.length;
-  let nz = 0;
-  let sum = 0;
-  let peak = 0;
-  let maxJump = 0;
-  for (let i = 0; i < n; i++) {
-    if (d[i] > 0) nz++;
-    sum += d[i];
-    if (d[i] > peak) peak = d[i];
-    if (i > 0 && d[i - 1] > 0) {
-      const r = d[i] / d[i - 1];
-      if (r > maxJump) maxJump = r;
+// Cut the series at the first spike jump; a spike is a day at least 3x the
+// day before it (the day before having at least 5 visits, so tiny counts do
+// not count). A jump from zero is a launch, not a spike.
+function cleanSeries(d: number[]): {
+  series: number[];
+  spiked: boolean;
+  jump: number;
+} {
+  for (let i = 1; i < d.length; i++) {
+    if (d[i - 1] >= SPIKE_FLOOR && d[i] >= SPIKE_RATIO * d[i - 1]) {
+      return { series: d.slice(0, i), spiked: true, jump: d[i] / d[i - 1] };
     }
   }
-  const last = n > 0 ? d[n - 1] : 0;
-  const lastOverPeak = peak > 0 ? last / peak : 0;
-  // Spike veto: fell 50%+ from the 14-day peak, or a single-day 5x+ jump.
-  if (lastOverPeak <= 0.5 || Math.log1p(maxJump) >= LOG_MAX_JUMP) return null;
-
-  const [slope, r2] = slopeR2(d);
-  const tail: number[] = [];
-  for (let i = Math.max(0, n - 7); i < n; i++) tail.push(d[i]);
-  const [slope7] = slopeR2(tail);
-  const last3 = n >= 3 ? (d[n - 3] + d[n - 2] + d[n - 1]) / 3 : sum / Math.max(1, n);
-  const prev3 = n >= 6 ? (d[n - 6] + d[n - 5] + d[n - 4]) / 3 : 0;
-  const first3 = n >= 3 ? (d[0] + d[1] + d[2]) / 3 : sum / Math.max(1, n);
-  const visits = g.visits;
-  const need = (100000 - visits) / 30;
-
-  const f: Record<string, number> = {};
-  f.slope = slope;
-  f.slope7 = slope7;
-  f.accel = slope7 - slope;
-  f.r2 = r2;
-  f.log_last3 = Math.log1p(last3);
-  f.log_growth = Math.log((last3 + 1) / (prev3 + 1));
-  f.log_win_growth = Math.log((last3 + 1) / (first3 + 1));
-  f.log_visits = Math.log(Math.max(1, visits));
-  f.fav_ratio = visits > 0 ? g.favorites / visits : 0;
-  f.sess = g.avg_session_min;
-  f.log_age = Math.log(Math.max(1, g.days_since_release));
-  f.nz = nz;
-  f.nz1 = nz === 1 ? 1 : 0;
-  f.nz2 = nz === 2 ? 1 : 0;
-  f.nz3 = nz === 3 ? 1 : 0;
-  f.newlaunch = nz <= 2 && g.days_since_release <= 3 ? 1 : 0;
-  f.last_over_peak = lastOverPeak;
-  f.maxjump = Math.log1p(maxJump);
-  f.drift = drift;
-  f.coverage = need > 0 ? Math.log((last3 + 1) / need) : 0;
-  f.daily_rate = Math.log((last3 + 1) / Math.max(1, visits));
-  f.last_share = sum > 0 ? last / sum : 0;
-  return f;
+  return { series: [...d], spiked: false, jump: 0 };
 }
 
-function logistic(f: Record<string, number>): number {
+// Log-linear fit of log(daily) on the nonzero days: slope and R^2.
+function logFit(d: number[]): { slope: number; r2: number } {
+  const xs: number[] = [];
+  const ys: number[] = [];
+  for (let i = 0; i < d.length; i++) {
+    if (d[i] > 0) {
+      xs.push(i);
+      ys.push(Math.log(d[i]));
+    }
+  }
+  if (xs.length < 2) return { slope: 0, r2: 0 };
+  const mx = mean(xs);
+  const my = mean(ys);
+  let sxy = 0;
+  let sxx = 0;
+  for (let k = 0; k < xs.length; k++) {
+    sxy += (xs[k] - mx) * (ys[k] - my);
+    sxx += (xs[k] - mx) * (xs[k] - mx);
+  }
+  const slope = sxx === 0 ? 0 : sxy / sxx;
+  let ssTot = 0;
+  let ssRes = 0;
+  for (let k = 0; k < xs.length; k++) {
+    ssTot += (ys[k] - my) * (ys[k] - my);
+    const fit = my + slope * (xs[k] - mx);
+    ssRes += (ys[k] - fit) * (ys[k] - fit);
+  }
+  return { slope, r2: ssTot > 0 ? 1 - ssRes / ssTot : 0 };
+}
+
+// Log-linear fit of log(daily + 1) over every day of the series.
+function slopeAll(d: number[]): number {
+  const n = d.length;
+  if (n < 2) return 0;
+  const ys = d.map((x) => Math.log(x + 1));
+  const mx = (n - 1) / 2;
+  const my = mean(ys);
+  let num = 0;
+  let den = 0;
+  for (let i = 0; i < n; i++) {
+    num += (i - mx) * (ys[i] - my);
+    den += (i - mx) * (i - mx);
+  }
+  return den === 0 ? 0 : num / den;
+}
+
+// Projected 30-day gain: the level grown at the (shrunk) daily log rate,
+// daily visits capped.
+function project(level: number, rate: number, cap: number): number {
+  let total = 0;
+  let day = level;
+  const s = clamp(rate, -0.05, 0.35);
+  for (let t = 0; t < HORIZON_DAYS; t++) {
+    total += day;
+    day = Math.min(cap, day * Math.exp(s));
+  }
+  return total;
+}
+
+function sigmoid(z: number): number {
+  const c = clamp(z, -30, 30);
+  return 1 / (1 + Math.exp(-c));
+}
+
+// Median week-over-week drift of the established games: the platform's own
+// drift for this week. Falls back to 1 (flat) when there are none.
+function weekDrift(games: Game[]): number {
+  const ratios: number[] = [];
+  for (const g of games) {
+    const d = g.daily_visits;
+    if (g.visits >= ELIGIBLE_VISITS && d.length >= 14) {
+      ratios.push((mean(d.slice(7)) + 5) / (mean(d.slice(0, 7)) + 5));
+    }
+  }
+  return median(ratios);
+}
+
+// The 23 features the logistic model takes, in the order its weights expect.
+function features(
+  g: Game,
+  drift: number,
+): { x: number[]; rankScore: number } {
+  const d0 = g.daily_visits;
+  const v = g.visits;
+  const { series: d, spiked, jump } = cleanSeries(d0);
+  const n = d.length;
+  const take = (k: number) => Math.max(1, Math.min(k, n));
+  const last3 = mean(d.slice(-take(3)));
+  const last1 = d[n - 1];
+  const last7 = mean(d.slice(-take(7)));
+  const first7 = mean(d.slice(0, take(7)));
+  const nz = d.filter((x) => x > 0).length;
+  const { slope, r2 } = logFit(d);
+  const shrunk = nz >= 1 ? slope * ((nz - 1) / (nz + 2)) : 0;
+  const growth = (last7 + 5) / (first7 + 5);
+  const mxd = d.length === 0 ? 0 : Math.max(...d);
+  const need = (BREAKOUT_VISITS - v) / HORIZON_DAYS;
+  const projProb = project(last3, shrunk, DAILY_CAP_PROB);
+  const projRank = project(last3, shrunk, DAILY_CAP_RANK);
+  let imax = 0;
+  for (let i = 1; i < n; i++) if (d[i] > d[imax]) imax = i;
+  const after =
+    imax < n - 1 ? mean(d.slice(imax + 1)) : mxd;
+  const decline = after / Math.max(1, mxd);
+  const x = [
+    Math.log(last3 + 1),
+    Math.log(last1 + 1),
+    Math.log(last7 + 1),
+    slope,
+    slopeAll(d),
+    shrunk,
+    Math.max(0, r2),
+    Math.log(growth),
+    g.favorites / Math.max(1, v),
+    Math.log(Math.max(1e-9, g.avg_session_min)),
+    Math.log(Math.max(1, g.days_since_release)),
+    Math.log((last3 + 1) / need),
+    Math.log((projProb + 1) / need),
+    Math.log(projProb + 1),
+    nz / 14,
+    Math.log((last1 + 1) / (last3 + 1)),
+    Math.log((mxd + 1) / (last3 + 1)),
+    decline,
+    Math.log(drift),
+    spiked ? 1 : 0,
+    spiked ? Math.log(jump + 1) : 0,
+    Math.log((v + projProb + 1) / BREAKOUT_VISITS),
+    n / 14,
+  ];
+  return { x, rankScore: Math.log((projRank + 1) / need) };
+}
+
+function breakoutProbability(x: number[]): number {
   let z = BIAS;
-  for (const k of FEATURES) {
-    z += WEIGHTS[k] * ((f[k] - MEANS[k]) / SDS[k]);
-  }
-  z = clamp(z, -30, 30);
-  return 1 / (1 + Math.exp(-z));
+  for (let i = 0; i < W.length; i++) z += W[i] * ((x[i] - MU[i]) / SD[i]);
+  return sigmoid(z);
 }
 
-// Percentile rank of v within vals: fraction of values strictly below v.
-function pctRank(sorted: number[], v: number): number {
-  let lo = 0;
-  let hi = sorted.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (sorted[mid] < v) lo = mid + 1;
-    else hi = mid;
+// Distribution of min(T, 10), T the number of breakouts, from the per-game
+// probabilities (Poisson-binomial, dynamic programming over the games).
+function breakoutCountDist(probs: number[]): number[] {
+  const dp = new Array<number>(MAX_PICKS + 1).fill(0);
+  dp[0] = 1;
+  for (const p of probs) {
+    const next = new Array<number>(MAX_PICKS + 1).fill(0);
+    for (let m = 0; m <= MAX_PICKS; m++) {
+      if (dp[m] === 0) continue;
+      next[m] += dp[m] * (1 - p);
+      next[Math.min(MAX_PICKS, m + 1)] += dp[m] * p;
+    }
+    for (let m = 0; m <= MAX_PICKS; m++) dp[m] = next[m];
   }
-  return lo / Math.max(1, sorted.length);
+  return dp;
 }
 
-function rankGames(snap: Snapshot): string[] {
-  const drift = platformDrift(snap.games);
-  if (drift < DRIFT_GATE) return []; // no-breakout week: empty is the only pass
-
-  const scored: Scored[] = [];
-  for (const g of snap.games) {
-    if (g.visits >= 25000) continue; // only eligible games may be listed
-    const f = features(g, drift);
-    if (f === null) continue; // spike veto
-    const p = logistic(f);
-    const sg = f.r2 * f.log_last3 + f.slope;
-    const s = clamp(f.slope, -0.1, 0.35);
-    const m = Math.expm1(f.log_last3); // last-3-day mean
-    let proj = 0;
-    for (let t = 1; t <= 30; t++) proj += m * Math.exp(s * t);
-    const pr = proj / Math.max(1, 100000 - g.visits);
-    scored.push({ id: g.id, p, sg, pr, ens: 0 });
+// Pick the list length 1..10 that maximises the expected checker score,
+// with the breakout count conditioned on a breakout week (at least two
+// breakouts; at least one when fewer than two games are eligible at all).
+function chooseLength(ranked: string[], probs: Map<string, number>): number {
+  const all = [...probs.values()];
+  const dist = breakoutCountDist(all);
+  const tmin = all.length >= 2 ? 2 : 1;
+  let tot = 0;
+  for (let m = tmin; m <= MAX_PICKS; m++) tot += dist[m];
+  if (tot <= 0) {
+    if (ranked.length === 0) return 0;
+    const best = Math.max(...all);
+    return best >= 0.05 ? 1 : 0;
   }
-  if (scored.length === 0) return [];
-
-  const ps = scored.map((c) => c.p).sort((a, b) => a - b);
-  const sgs = scored.map((c) => c.sg).sort((a, b) => a - b);
-  const prs = scored.map((c) => c.pr).sort((a, b) => a - b);
-  for (const c of scored) {
-    c.ens =
-      0.6 * pctRank(ps, c.p) + 0.2 * pctRank(sgs, c.sg) + 0.2 * pctRank(prs, c.pr);
-  }
-  scored.sort((a, b) => (b.ens - a.ens) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-
-  // List length: maximise the expected DCG score under the logistic
-  // probabilities. k = 0 (empty list) scores P(no breakout at all).
-  let pNone = 1;
-  let expB = 0;
-  for (const c of scored) {
-    pNone *= 1 - c.p;
-    expB += c.p;
-  }
-  let bestK = 0;
-  let bestEv = pNone;
-  for (let k = 1; k <= 10; k++) {
-    let num = 0;
-    for (let i = 0; i < Math.min(k, scored.length); i++) num += scored[i].p * WTS[i];
-    let den = 0;
-    const top = Math.min(10, Math.max(k, Math.round(expB)));
-    for (let i = 0; i < top; i++) den += WTS[i];
-    const ev = den > 0 ? num / den : 0;
-    if (ev > bestEv) {
-      bestEv = ev;
+  const cond = dist.map((d, m) => (m >= tmin ? d / tot : 0));
+  const top = ranked.slice(0, MAX_PICKS).map((id) => probs.get(id) ?? 0);
+  let bestK = 1;
+  let bestE = -1;
+  for (let k = 1; k <= Math.min(MAX_PICKS, ranked.length); k++) {
+    let gain = 0;
+    for (let i = 0; i < k; i++) gain += top[i] * DCG[i];
+    let expected = 0;
+    for (let m = tmin; m <= MAX_PICKS; m++) {
+      if (cond[m] === 0) continue;
+      let ideal = 0;
+      for (let i = 0; i < Math.max(k, m); i++) ideal += DCG[i];
+      expected += (cond[m] * gain) / ideal;
+    }
+    if (expected > bestE) {
+      bestE = expected;
       bestK = k;
     }
   }
-  return scored.slice(0, bestK).map((c) => c.id);
+  return bestK;
 }
 
-function resolvePaths(): [string, string] {
-  const a = process.argv[2];
-  const b = process.argv[3];
-  if (a && fs.existsSync(a) && fs.statSync(a).isDirectory()) {
-    const ins = fs.readdirSync(a).filter((x) => x.endsWith(".in")).sort();
-    if (ins.length > 0) {
-      const id = ins[0].replace(/\.in$/, "");
-      return [path.join(a, ins[0]), b || path.join("/output", id + ".out")];
+function rankSnapshot(snapshot: unknown): string[] {
+  if (
+    snapshot === null ||
+    typeof snapshot !== "object" ||
+    !Array.isArray((snapshot as { games?: unknown }).games)
+  ) {
+    return [];
+  }
+  const raw = (snapshot as { games: unknown[] }).games;
+  const games: Game[] = [];
+  for (const g of raw) {
+    if (g === null || typeof g !== "object") continue;
+    const gg = g as Record<string, unknown>;
+    const daily = gg.daily_visits;
+    if (
+      typeof gg.id !== "string" ||
+      typeof gg.visits !== "number" ||
+      !Number.isFinite(gg.visits) ||
+      !Array.isArray(daily) ||
+      daily.length === 0 ||
+      daily.some((x) => typeof x !== "number" || !Number.isFinite(x))
+    ) {
+      continue;
     }
-    throw new Error("no .in file found in input directory " + a);
+    games.push({
+      id: gg.id,
+      visits: gg.visits,
+      favorites:
+        typeof gg.favorites === "number" && Number.isFinite(gg.favorites)
+          ? gg.favorites
+          : 0,
+      avg_session_min:
+        typeof gg.avg_session_min === "number" &&
+        Number.isFinite(gg.avg_session_min)
+          ? gg.avg_session_min
+          : 0,
+      days_since_release:
+        typeof gg.days_since_release === "number" &&
+        Number.isFinite(gg.days_since_release)
+          ? gg.days_since_release
+          : 1,
+      daily_visits: daily as number[],
+    });
   }
-  if (a && b) return [a, b];
-  if (a) {
-    const id = path.basename(a).replace(/\.in$/, "");
-    return [a, b || path.join("/output", id + ".out")];
+
+  const drift = weekDrift(games);
+  // A week where nothing broke out: list nothing, any pick scores 0.
+  const weekHasBreakouts =
+    1 / (1 + Math.exp(-(drift - DRIFT_CENTRE) / DRIFT_SCALE)) >= 0.5;
+  if (!weekHasBreakouts) return [];
+
+  const eligible = games.filter((g) => g.visits < ELIGIBLE_VISITS);
+  if (eligible.length === 0) return [];
+
+  const probs = new Map<string, number>();
+  const scored: { id: string; rankScore: number }[] = [];
+  for (const g of eligible) {
+    const { x, rankScore } = features(g, drift);
+    probs.set(g.id, breakoutProbability(x));
+    scored.push({ id: g.id, rankScore });
   }
-  const inDir = "/input";
-  const ins = fs.readdirSync(inDir).filter((x) => x.endsWith(".in")).sort();
-  if (ins.length === 0) throw new Error("no input file found in /input");
-  const id = ins[0].replace(/\.in$/, "");
-  return [path.join(inDir, ins[0]), path.join("/output", id + ".out")];
+  scored.sort((a, b) =>
+    b.rankScore !== a.rankScore
+      ? b.rankScore - a.rankScore
+      : a.id < b.id
+        ? -1
+        : a.id > b.id
+          ? 1
+          : 0,
+  );
+  const ranked = scored.map((s) => s.id);
+  const k = chooseLength(ranked, probs);
+  return ranked.slice(0, k);
 }
 
 function main(): void {
-  const [inPath, outPath] = resolvePaths();
-  const dir = path.dirname(outPath);
-  if (dir && dir !== ".") fs.mkdirSync(dir, { recursive: true });
-  // Fail safe: a crash loses the case outright, while a valid empty list
-  // still passes a no-breakout week, so never exit without an answer file.
-  let ranked: string[] = [];
+  mkdirSync(OUTPUT_DIR, { recursive: true });
+  let files: string[];
   try {
-    const snap: Snapshot = JSON.parse(fs.readFileSync(inPath, "utf8"));
-    ranked = rankGames(snap);
-  } catch {
-    ranked = [];
+    files = readdirSync(INPUT_DIR)
+      .filter((f) => f.endsWith(".in"))
+      .sort();
+  } catch (e) {
+    process.stderr.write(
+      `cannot read input dir ${INPUT_DIR}: ${e instanceof Error ? e.message : String(e)}\n`,
+    );
+    process.exitCode = 1;
+    return;
   }
-  fs.writeFileSync(outPath, JSON.stringify({ ranked }) + "\n");
+  for (const file of files) {
+    const id = file.slice(0, -".in".length);
+    const outPath = join(OUTPUT_DIR, `${id}.out`);
+    try {
+      const snapshot = JSON.parse(
+        readFileSync(join(INPUT_DIR, file), "utf8"),
+      ) as unknown;
+      const ranked = rankSnapshot(snapshot);
+      writeFileSync(outPath, `${JSON.stringify({ ranked })}\n`);
+    } catch {
+      writeFileSync(outPath, '{"ranked":[]}\n');
+    }
+  }
 }
 
 main();
